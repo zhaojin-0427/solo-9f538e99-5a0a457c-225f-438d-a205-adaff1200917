@@ -182,6 +182,8 @@ class BatchPreviewOut(BaseModel):
 class BatchAppliedOut(BaseModel):
     batch_id: int
     revision: int
+    base_revision: int = 0
+    rebased: bool = False
     status: Literal["applied"]
     published_before: int
     published_revision: int
@@ -195,6 +197,7 @@ class BatchAppliedOut(BaseModel):
 class BatchSummaryOut(BaseModel):
     batch_id: int
     revision: int
+    base_revision: int = 0
     status: Literal["pending", "applied", "cancelled"]
     upsert_count: int
     delete_count: int

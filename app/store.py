@@ -2,14 +2,23 @@
 
 At any time there are two independent record sets:
 
-* the **published** set — the last applied batch.  Frame lookups always use
-  it, including while a correction batch is being reviewed.
+* the **published** sheet — the record set materialised by the last applied
+  batch.  Frame lookups always use it, including while a correction batch is
+  being reviewed.
 * the **draft** set — the single open batch.  It is invisible to lookups
   until it is applied.
 
-A batch row owns its clapper records.  Applying a batch is a state flip from
-``pending`` to ``applied`` and a change of ``published_revision`` inside one
-transaction, so a reader never observes a half-applied sheet.
+A batch row owns the operations it was submitted with (the delta of
+upserts/deletes) and the full sheet it was checked against when it was
+stored.  Publishing is a compare-and-set state flip plus a
+``published_revision`` change inside one write transaction.  Concurrent
+direct batches are rebased onto the newest published sheet inside that
+transaction, so a later publish merges the earlier batch's untouched
+records instead of overwriting them with a stale snapshot.
+
+Read-only queries that must stay self-consistent (frame lookups) take a
+single SQLite snapshot transaction: revision, records and analysis inputs
+are all read from the same effective table version.
 """
 
 from __future__ import annotations
@@ -36,6 +45,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_master
 CREATE TABLE IF NOT EXISTS batches (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     revision INTEGER NOT NULL UNIQUE,
+    base_revision INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'cancelled')),
     operations TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -109,6 +119,13 @@ def _ensure_wal(connection: sqlite3.Connection) -> None:
 def init_db(connection: sqlite3.Connection) -> None:
     _ensure_wal(connection)
     connection.executescript(SCHEMA)
+    # Migrate databases created by earlier releases (the Docker volume keeps
+    # the old file across image upgrades).
+    batch_columns = {row[1] for row in connection.execute("PRAGMA table_info(batches)")}
+    if "base_revision" not in batch_columns:
+        connection.execute(
+            "ALTER TABLE batches ADD COLUMN base_revision INTEGER NOT NULL DEFAULT 0"
+        )
     connection.execute(
         "INSERT OR IGNORE INTO state(key, value) VALUES ('published_revision', '0')"
     )
@@ -118,6 +135,25 @@ def init_db(connection: sqlite3.Connection) -> None:
 def transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     """One atomic unit of work; any exception rolls the whole batch back."""
     connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield connection
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
+    else:
+        connection.execute("COMMIT")
+
+
+@contextmanager
+def read_snapshot(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """A single consistent read snapshot for one query.
+
+    With ``isolation_level=None`` every SELECT is its own autocommit
+    transaction otherwise, so a publish committing between the revision read
+    and the records read could make a response mix two sheet versions.
+    A deferred ``BEGIN`` pins one WAL snapshot for all reads in the block.
+    """
+    connection.execute("BEGIN")
     try:
         yield connection
     except BaseException:
@@ -185,8 +221,11 @@ def batch_records(connection: sqlite3.Connection, batch_id: int) -> list[dict[st
     return [dict(row) for row in rows]
 
 
-def published_records(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-    revision = published_revision(connection)
+def published_records(
+    connection: sqlite3.Connection, revision: int | None = None
+) -> list[dict[str, Any]]:
+    if revision is None:
+        revision = published_revision(connection)
     if revision == 0:
         return []
     rows = connection.execute(
@@ -200,18 +239,25 @@ def published_records(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def set_published_revision(connection: sqlite3.Connection, revision: int) -> None:
+    connection.execute(
+        "UPDATE state SET value = ? WHERE key = 'published_revision'",
+        (str(revision),),
+    )
+
+
 def pending_batch(connection: sqlite3.Connection) -> dict[str, Any] | None:
     row = connection.execute(
-        "SELECT id, revision, status, operations, created_at, applied_at, cancelled_at "
-        "FROM batches WHERE status = 'pending'"
+        "SELECT id, revision, base_revision, status, operations, created_at, "
+        "applied_at, cancelled_at FROM batches WHERE status = 'pending'"
     ).fetchone()
     return _batch(row)
 
 
 def find_batch(connection: sqlite3.Connection, batch_id: int) -> dict[str, Any] | None:
     row = connection.execute(
-        "SELECT id, revision, status, operations, created_at, applied_at, cancelled_at "
-        "FROM batches WHERE id = ?",
+        "SELECT id, revision, base_revision, status, operations, created_at, "
+        "applied_at, cancelled_at FROM batches WHERE id = ?",
         (batch_id,),
     ).fetchone()
     return _batch(row)
@@ -219,8 +265,8 @@ def find_batch(connection: sqlite3.Connection, batch_id: int) -> dict[str, Any] 
 
 def list_batches(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = connection.execute(
-        "SELECT id, revision, status, operations, created_at, applied_at, cancelled_at "
-        "FROM batches ORDER BY id"
+        "SELECT id, revision, base_revision, status, operations, created_at, "
+        "applied_at, cancelled_at FROM batches ORDER BY id"
     ).fetchall()
     return [_batch(row) for row in rows if row is not None]
 
@@ -243,7 +289,8 @@ def applied_batch(connection: sqlite3.Connection) -> dict[str, Any] | None:
     if revision == 0:
         return None
     row = connection.execute(
-        "SELECT id, revision, status, operations, created_at, applied_at, cancelled_at "
+        "SELECT id, revision, base_revision, status, operations, created_at, "
+        "applied_at, cancelled_at "
         "FROM batches WHERE status = 'applied' AND revision = ?",
         (revision,),
     ).fetchone()

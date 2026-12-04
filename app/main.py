@@ -19,9 +19,19 @@ DESCRIPTION = """
 * 每条打板记录写同一拍在两条素材里的帧号：`frame_a + offset_a == frame_b + offset_b`。
 * 主素材固定 `offset = 0`，主素材首帧为 **第 0 帧**。
 * 打板记录连成的路径决定每条素材的偏移；若两条对时路径给出不同偏移，整批退回。
-* 允许一批增删打板记录；批次是整个记录集的一次替换。
+* 允许一批增删打板记录；批次是增量（upserts + deletes），发布时按最新生效表合并。
 * 暂存（待审）批次在核对期间**不影响**查询：查询始终使用已生效（published）的记录。
 * 批次生效后，新查询按整批改后的记录换算。连不到主素材的素材查询返回 `409 asset_not_aligned`。
+
+## 并发发布（两位场记同时改板）
+
+* 直接发布（`apply=true`）的批次先各自**并行核对**；发布只在写事务内串行提交，
+  并把本批增量**按最新生效表重新合并、重新核对**。
+* 两笔都成功时，后发布的一批保留前一批已写入、而本批没有改动的记录；
+  若重核发现对时矛盾，仍按原格式返回 `409 sync_conflict`（打板编号 + 帧差），整批不留。
+* 待审批次的 `/apply` 与 `/cancel` 用状态条件更新（CAS）竞争：**先入账的一笔生效**，
+  另一笔返回 `409 batch_not_pending`；撤销成功后的迟到批准不会发布该批。
+* 帧查询在同一个读快照内取版号、打板路径与帧号，三者必定来自同一张生效表。
 
 ## 演示顺序
 
@@ -108,6 +118,7 @@ def _batch_summary(batch: dict[str, Any]) -> models.BatchSummaryOut:
     return models.BatchSummaryOut(
         batch_id=batch["id"],
         revision=batch["revision"],
+        base_revision=batch.get("base_revision", 0),
         status=batch["status"],
         upsert_count=len(operations.get("upserts", [])),
         delete_count=len(operations.get("deletes", [])),
@@ -219,17 +230,21 @@ def get_asset(asset_id: Annotated[int, Path(gt=0)], connection: Connection):
     response_model=models.RevisionInfoOut,
 )
 def current_versions(connection: Connection):
-    published = store.applied_batch(connection)
-    pending = store.pending_batch(connection)
+    with store.read_snapshot(connection):
+        published = store.applied_batch(connection)
+        pending = store.pending_batch(connection)
+        published_revision = store.published_revision(connection)
+        published_record_count = len(store.published_records(connection, published_revision))
+        pending_record_count = (
+            len(store.batch_records(connection, pending["id"])) if pending else None
+        )
     return models.RevisionInfoOut(
-        published_revision=store.published_revision(connection),
+        published_revision=published_revision,
         published_batch_id=published["id"] if published else None,
-        published_record_count=len(store.published_records(connection)),
+        published_record_count=published_record_count,
         pending_batch_id=pending["id"] if pending else None,
         pending_revision=pending["revision"] if pending else None,
-        pending_record_count=(
-            len(store.batch_records(connection, pending["id"])) if pending else None
-        ),
+        pending_record_count=pending_record_count,
     )
 
 
@@ -297,6 +312,8 @@ def create_batch(
         content=models.BatchAppliedOut(
             batch_id=info["batch_id"],
             revision=info["revision"],
+            base_revision=info.get("base_revision", info["published_before"]),
+            rebased=info.get("rebased", False),
             status="applied",
             published_before=info["published_before"],
             published_revision=info["revision"],
@@ -348,6 +365,8 @@ def apply_batch(batch_id: Annotated[int, Path(gt=0)], connection: Connection):
     return models.BatchAppliedOut(
         batch_id=batch_id,
         revision=info["revision"],
+        base_revision=info.get("base_revision", batch.get("base_revision", 0)),
+        rebased=False,
         status="applied",
         published_before=info["published_before"],
         published_revision=info["revision"],

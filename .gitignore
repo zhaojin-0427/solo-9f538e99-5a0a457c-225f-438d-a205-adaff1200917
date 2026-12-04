@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 data/
 .venv/
+.tools/
 *.db
 *.db-wal
 *.db-shm
